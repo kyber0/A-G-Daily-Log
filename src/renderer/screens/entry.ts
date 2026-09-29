@@ -44,8 +44,8 @@ function getIndicator(date: string): { file: string; sheet: string } {
 /** Look up price from config price table */
 function lookupPrice(config: AppConfig, container: string, water: string, mode: SaleMode): number {
   const entry = config.priceTable.find(p =>
-    p.container === container &&
-    p.water === water
+    p.container.toUpperCase() === container.toUpperCase() &&
+    p.water.toUpperCase() === water.toUpperCase()
   )
   if (!entry) return 0
   return mode === 'PICKUP' ? entry.pickup : entry.deliver
@@ -228,7 +228,7 @@ export function renderEntryScreen(
 
             <!-- Price -->
             <div class="field">
-              <label for="inp-price">Price <span style="font-weight:400;font-size:11px;text-transform:none">(auto-filled, editable)</span></label>
+              <label for="inp-price">Unit Price <span style="font-weight:400;font-size:11px;text-transform:none">(auto-filled, editable)</span></label>
               <input type="number" id="inp-price" placeholder="0.00" min="0" step="any" />
             </div>
 
@@ -872,7 +872,7 @@ export function renderEntryScreen(
   function refreshWaterVisibility(): void {
     const selContainer = document.getElementById('sel-container') as HTMLInputElement
     const waterField   = document.getElementById('water-field')!
-    const selected = config.containerTypes.find(ct => ct.name === selContainer.value)
+    const selected = config.containerTypes.find(ct => ct.name.toUpperCase() === selContainer.value.trim().toUpperCase())
     // Hide water field when: no container selected, container type not in config (item entry), or container doesn't require water
     if (selected && selected.requiresWaterType) {
       waterField.classList.remove('hidden')
@@ -899,9 +899,9 @@ export function renderEntryScreen(
     const container = (document.getElementById('sel-container') as HTMLInputElement).value.trim().toUpperCase()
     const water     = (document.getElementById('sel-water')     as HTMLSelectElement).value
     const qty       = parseInt((document.getElementById('inp-qty') as HTMLInputElement).value, 10) || 1
-    const ct = config.containerTypes.find(c => c.name === container)
+    const ct = config.containerTypes.find(c => c.name.toUpperCase() === container)
     const effectiveWater = (ct !== undefined && ct.requiresWaterType) ? water : ''
-    const priceRow = config.priceTable.find(p => p.container === container && p.water === effectiveWater)
+    const priceRow = config.priceTable.find(p => p.container.toUpperCase() === container && p.water.toUpperCase() === effectiveWater.toUpperCase())
     const minQty   = parseMinQty(priceRow?.note ?? '')
     const hintEl   = document.getElementById('qty-hint')!
     const inp      = document.getElementById('inp-price') as HTMLInputElement
@@ -945,12 +945,16 @@ export function renderEntryScreen(
   }
 
   // ── Add / Edit ────────────────────────────────────────────────────────────
+  let isAddingSale = false
+
   function handleAdd(): void {
+    if (isAddingSale) return
+
     const container = (document.getElementById('sel-container') as HTMLInputElement).value.trim().toUpperCase()
     const water     = (document.getElementById('sel-water')     as HTMLSelectElement).value
     const qty       = parseInt((document.getElementById('inp-qty')   as HTMLInputElement).value, 10)
     const price     = parseFloat((document.getElementById('inp-price') as HTMLInputElement).value)
-    const ct        = config.containerTypes.find(c => c.name === container)
+    const ct        = config.containerTypes.find(c => c.name.toUpperCase() === container)
     const effectiveWater = (ct !== undefined && ct.requiresWaterType) ? water : ''
 
     if (!container) { showToast('Please select a container type.', 'error'); return }
@@ -958,57 +962,75 @@ export function renderEntryScreen(
     if (isNaN(price) || price < 0) { showToast('Please enter a valid price.', 'error'); return }
 
     // Enforce minimum quantity from price table note
-    const ct2 = config.containerTypes.find(c => c.name === container)
-    const effectiveWater2 = (ct2 !== undefined && ct2.requiresWaterType) ? water : ''
-    const priceRow = config.priceTable.find(p => p.container === container && p.water === effectiveWater2)
+    const priceRow = config.priceTable.find(p => p.container.toUpperCase() === container && p.water.toUpperCase() === effectiveWater.toUpperCase())
     const minQty = parseMinQty(priceRow?.note ?? '')
     if (currentMode === 'DELIVER' && minQty > 1 && qty < minQty) {
       showToast(`Minimum order for wholesale deliver is ${minQty} bottles.`, 'error', 4000)
       return
     }
 
-    if (editingIndex !== null) {
-      // Update existing row
-      const oldRow = rows[editingIndex]
-      const qtyDiff = qty - oldRow.qty
-      let diffStr = ''
-      if (qtyDiff > 0) diffStr = ` (Added +${qtyDiff} qty)`
-      else if (qtyDiff < 0) diffStr = ` (Subtracted ${Math.abs(qtyDiff)} qty)`
+    // Lock to prevent double-click / rapid multiple-clicks accidental duplicate additions
+    isAddingSale = true
+    const addBtn = document.getElementById('btn-add') as HTMLButtonElement | null
+    if (addBtn) addBtn.disabled = true
 
-      rows[editingIndex] = { sn: editingIndex + 1, container, water: effectiveWater, qty, mode: currentMode, price }
-      window.api.appendLog('EDIT_SALE', `[For ${currentDate}] Edited row ${editingIndex + 1}: changed to ${qty}x ${container} ${effectiveWater} @ ₱${price}${diffStr}`)
-      cancelEdit()
-    } else {
-      // Check for exact match to aggregate
-      const existingIdx = rows.findIndex(r => 
-        r.container === container && 
-        r.water === effectiveWater && 
-        r.mode === currentMode && 
-        r.price === price
-      )
+    try {
+      if (editingIndex !== null) {
+        // Update existing row
+        const oldRow = rows[editingIndex]
+        const qtyDiff = qty - oldRow.qty
+        let diffStr = ''
+        if (qtyDiff > 0) diffStr = ` (Added +${qtyDiff} qty)`
+        else if (qtyDiff < 0) diffStr = ` (Subtracted ${Math.abs(qtyDiff)} qty)`
 
-      if (existingIdx !== -1) {
-        // Aggregate qty
-        rows[existingIdx].qty += qty
-        const newQty = rows[existingIdx].qty
-        window.api.appendLog('ADD_SALE', `[For ${currentDate}] Aggregated +${qty} qty into row ${existingIdx + 1} (New total: ${newQty}x ${container})`)
+        rows[editingIndex] = { sn: editingIndex + 1, container, water: effectiveWater, qty, mode: currentMode, price }
+        window.api.appendLog('EDIT_SALE', `[For ${currentDate}] Edited row ${editingIndex + 1}: changed to ${qty}x ${container} ${effectiveWater} @ ₱${price}${diffStr}`)
+        showToast(`Updated row ${editingIndex + 1}: ${qty}x ${container}`, 'success')
+        cancelEdit()
       } else {
-        // Check 30-row limit
-        if (rows.length >= MAX_ROWS) {
-          showToast('Daily limit of 30 entries reached. Please consolidate quantities.', 'error', 5000)
-          return
+        // Check for exact match to aggregate
+        const existingIdx = rows.findIndex(r => 
+          r.container.toUpperCase() === container && 
+          r.water.toUpperCase() === effectiveWater.toUpperCase() && 
+          r.mode === currentMode && 
+          r.price === price
+        )
+
+        if (existingIdx !== -1) {
+          // Aggregate qty
+          rows[existingIdx].qty += qty
+          const newQty = rows[existingIdx].qty
+          window.api.appendLog('ADD_SALE', `[For ${currentDate}] Aggregated +${qty} qty into row ${existingIdx + 1} (New total: ${newQty}x ${container})`)
+          showToast(`Consolidated +${qty} into row ${existingIdx + 1} (New total: ${newQty}x ${container})`, 'info')
+        } else {
+          // Check 30-row limit
+          if (rows.length >= MAX_ROWS) {
+            showToast('Daily limit of 30 entries reached. Please consolidate quantities.', 'error', 5000)
+            return
+          }
+          rows.push({ sn: rows.length + 1, container, water: effectiveWater, qty, mode: currentMode, price })
+          window.api.appendLog('ADD_SALE', `[For ${currentDate}] Added ${qty}x ${container} ${effectiveWater} (${currentMode}) @ ₱${price}`)
+          showToast(`Added row ${rows.length}: ${qty}x ${container}`, 'success')
         }
-        rows.push({ sn: rows.length + 1, container, water: effectiveWater, qty, mode: currentMode, price })
-        window.api.appendLog('ADD_SALE', `[For ${currentDate}] Added ${qty}x ${container} ${effectiveWater} (${currentMode}) @ ₱${price}`)
       }
+
+      reassignSns()
+      refreshTable()
+      triggerAutoSave()
+
+      // Reset qty to 1 and refresh price (bottle types change price with qty)
+      ;(document.getElementById('inp-qty') as HTMLInputElement).value = '1'
+      autofillPrice()
+    } finally {
+      // Debounce window: re-enable button and release lock after 400ms
+      setTimeout(() => {
+        isAddingSale = false
+        const currentBtn = document.getElementById('btn-add') as HTMLButtonElement | null
+        if (currentBtn) {
+          currentBtn.disabled = rows.length >= MAX_ROWS && editingIndex === null
+        }
+      }, 400)
     }
-
-    reassignSns()
-    refreshTable()
-    triggerAutoSave()
-
-    // Reset qty to 1
-    ;(document.getElementById('inp-qty') as HTMLInputElement).value = '1'
   }
 
   async function startEdit(index: number): Promise<void> {
@@ -1049,8 +1071,9 @@ export function renderEntryScreen(
     refreshWaterVisibility()
     selWater.value = row.water
     inpQty.value   = String(row.qty)
-    inpPrice.value = String(row.price)
+    // Set mode first before setting inpPrice so that autofillPrice() doesn't overwrite the stored row.price
     setMode(row.mode)
+    inpPrice.value = String(row.price)
 
     document.getElementById('edit-banner')!.classList.remove('hidden')
     document.getElementById('edit-row-num')!.textContent = String(index + 1)
