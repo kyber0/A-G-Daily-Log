@@ -7,7 +7,7 @@ import type {
 import { getSupabase, isJwtExpiredError, resetSupabaseClient, withSupabaseRetry } from '../supabase/client'
 import { isOnline } from '../store/syncEngine'
 import {
-  getLocalDb, enqueueWrite,
+  getLocalDb, enqueueWrite, getLocalWriteVersion, getUnresolvedStockMovementIds,
   getCachedItems, getCachedCategories, getCachedBuyers,
   getCachedStockMovements, getCachedRestockOrders,
   cacheItems, cacheCategories, cacheBuyers, cacheStockMovements, cacheRestockOrders,
@@ -160,6 +160,7 @@ export function registerStockDbIpc(): void {
       })
 
       // 4. Movements (fetch all chunked if large)
+      const movementVersion = getLocalWriteVersion('stock_movements')
       let allMovements: any[] = []
       let from = 0
       const pageSize = 1000
@@ -176,6 +177,7 @@ export function registerStockDbIpc(): void {
             )
           `)
           .order('date', { ascending: true })
+          .order('id')
           .range(from, from + pageSize - 1)
 
         if (movErr) {
@@ -192,6 +194,12 @@ export function registerStockDbIpc(): void {
         from += pageSize
       }
 
+      const unresolved = getUnresolvedStockMovementIds()
+      allMovements = allMovements.filter(row => !unresolved.has(row.id))
+      for (const row of getCachedStockMovements()) {
+        if (!unresolved.has(String(row.id))) continue
+        allMovements.push({ ...row, items: { name: row.item_name, code: row.item_code }, buyers: { name: row.buyer_name } })
+      }
       const movements: StockMovement[] = allMovements.map(m => {
         const itm = m.items || {}
         const itmLabel = `${itm.code || m.item_id?.substring(0, 8) || ''} - ${itm.name || 'Item'}`
@@ -239,6 +247,8 @@ export function registerStockDbIpc(): void {
           note: o.note || undefined
         }
       })
+
+      if (getLocalWriteVersion('stock_movements') !== movementVersion) return buildStockDbFromCache()
 
       // 6. Compute derived StockItemRow[]
       const movementsByItem = new Map<string, { qtyIn: number; qtyOut: number }>()
@@ -297,7 +307,7 @@ export function registerStockDbIpc(): void {
           created_at: i.createdAt || '',
           updated_at: i.updatedAt || ''
         })))
-        cacheStockMovements(movements.map(m => ({
+        cacheStockMovements(movements.filter(m => !unresolved.has(m.id)).map(m => ({
           id: m.id,
           item_id: m.itemId,
           item_name: null,

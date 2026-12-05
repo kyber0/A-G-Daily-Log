@@ -7,6 +7,7 @@ const listenerMap = new Map<(...args: any[]) => void, (_event: any, ...args: any
 const ALLOWED_RECEIVE_CHANNELS = new Set([
   'connectivity:change',
   'sync:dead-items',
+  'sync:retail-rejected',
   'sync:complete',
   'update:status',
   'backup:progress'
@@ -37,7 +38,7 @@ contextBridge.exposeInMainWorld('api', {
   loadDay: (date: string): Promise<IpcResult<SaleRow[]>> =>
     ipcRenderer.invoke('loadDay', date),
 
-  saveDay: (date: string, rows: SaleRow[], expenses: ExpenseEntry[] = []): Promise<IpcResult<DayTarget>> =>
+  saveDay: (date: string, rows: SaleRow[], expenses?: ExpenseEntry[]): Promise<IpcResult<DayTarget>> =>
     ipcRenderer.invoke('saveDay', date, rows, expenses),
 
   markDayClosed: (date: string, reason: string): Promise<IpcResult<DayTarget>> =>

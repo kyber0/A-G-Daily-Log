@@ -261,6 +261,7 @@ async function boot(): Promise<void> {
 
   // Initialize offline/online connectivity banner
   initConnectivityBanner()
+  window.api.on('sync:retail-rejected', (message: string) => showToast(`Retail sale rejected: ${message}`, 'error'))
 
   // Initialize full historical backup tracking & global floating progress widget
   initBackupStateListener()

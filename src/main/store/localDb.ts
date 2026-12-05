@@ -215,6 +215,11 @@ function initSchema(db: Database.Database): void {
 
     -- ── Sync Meta ─────────────────────────────────────────────────────────────
     -- Tracks last successful full-table sync timestamp per table.
+    CREATE TABLE IF NOT EXISTS local_write_versions (
+      table_name TEXT PRIMARY KEY,
+      version INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS sync_meta (
       table_name TEXT PRIMARY KEY,
       last_synced_at TEXT
@@ -230,6 +235,10 @@ function initSchema(db: Database.Database): void {
       updated_at TEXT
     );
   `)
+  const columns = db.pragma('table_info(sync_queue)') as { name: string }[]
+  if (!columns.some(c => c.name === 'last_attempt_at')) {
+    db.exec('ALTER TABLE sync_queue ADD COLUMN last_attempt_at TEXT')
+  }
 }
 
 // ── Sync Queue Helpers ────────────────────────────────────────────────────────
@@ -248,25 +257,28 @@ export interface SyncQueueItem {
   status: 'pending' | 'syncing' | 'done' | 'error' | 'dead'
   error_msg?: string
   attempts: number
+  last_attempt_at: string | null
 }
 
 export function enqueueWrite(
   tableName: string,
   operation: SyncQueueItem['operation'],
   payload: Record<string, unknown>
-): void {
+): string {
   const db = getLocalDb()
   const id = randomUUID()
   db.prepare(`
     INSERT INTO sync_queue (id, table_name, operation, payload, created_at, status, attempts)
     VALUES (?, ?, ?, ?, ?, 'pending', 0)
   `).run(id, tableName, operation, JSON.stringify(payload), new Date().toISOString())
+  bumpLocalWriteVersion(tableName)
+  return id
 }
 
 export function getPendingQueue(): SyncQueueItem[] {
   const db = getLocalDb()
   return db.prepare(`
-    SELECT * FROM sync_queue WHERE status IN ('pending', 'error') ORDER BY created_at ASC
+    SELECT * FROM sync_queue WHERE status IN ('pending', 'error') ORDER BY rowid ASC
   `).all() as SyncQueueItem[]
 }
 
@@ -279,7 +291,7 @@ export function hasPendingSyncForDate(tableName: string, date: string): boolean 
   const row = db.prepare(`
     SELECT 1 FROM sync_queue
     WHERE table_name = ?
-      AND status IN ('pending', 'syncing', 'error')
+      AND status IN ('pending', 'syncing', 'error', 'dead')
       AND (payload LIKE ? OR payload LIKE ?)
     LIMIT 1
   `).get(tableName, `%"date":"${date}"%`, `%"_deleteByDate":"${date}"%`)
@@ -294,7 +306,7 @@ export function hasPendingSyncForMonth(tableName: string, monthStr: string): boo
   const row = db.prepare(`
     SELECT 1 FROM sync_queue
     WHERE table_name = ?
-      AND status IN ('pending', 'syncing', 'error')
+      AND status IN ('pending', 'syncing', 'error', 'dead')
       AND payload LIKE ?
     LIMIT 1
   `).get(tableName, `%"date":"${monthStr}-%`)
@@ -304,8 +316,10 @@ export function hasPendingSyncForMonth(tableName: string, monthStr: string): boo
 export function markQueueItem(id: string, status: SyncQueueItem['status'], errorMsg?: string): void {
   const db = getLocalDb()
   db.prepare(`
-    UPDATE sync_queue SET status = ?, error_msg = ?, attempts = attempts + 1 WHERE id = ?
-  `).run(status, errorMsg || null, id)
+    UPDATE sync_queue SET status = ?, error_msg = ?, attempts = attempts + 1, last_attempt_at = ? WHERE id = ?
+  `).run(status, errorMsg || null, new Date().toISOString(), id)
+  const item = getQueueItem(id)
+  if (item && status === 'done') bumpLocalWriteVersion(item.table_name)
 }
 
 /** Move an item to 'dead' status — it will no longer be retried automatically */
@@ -328,14 +342,17 @@ export function getDeadQueueItems(): SyncQueueItem[] {
 export function retryDeadQueueItem(id: string): void {
   const db = getLocalDb()
   db.prepare(`
-    UPDATE sync_queue SET status = 'pending', error_msg = NULL, attempts = 0 WHERE id = ? AND status = 'dead'
+    UPDATE sync_queue SET status = 'pending', error_msg = NULL, attempts = 0, last_attempt_at = NULL WHERE id = ? AND status = 'dead'
   `).run(id)
 }
 
 /** Discard a dead-letter item permanently */
 export function discardDeadQueueItem(id: string): void {
   const db = getLocalDb()
-  db.prepare(`DELETE FROM sync_queue WHERE id = ? AND status = 'dead'`).run(id)
+  const item = getQueueItem(id)
+  if (db.prepare(`DELETE FROM sync_queue WHERE id = ? AND status = 'dead'`).run(id).changes && item) {
+    bumpLocalWriteVersion(item.table_name)
+  }
 }
 
 export function getPendingCount(): number {
@@ -678,22 +695,24 @@ export interface DayClosureRecord {
 export function setDayClosure(date: string, isClosed: boolean, reason: string): void {
   const now = new Date().toISOString()
   const db = getLocalDb()
-  db.prepare(`
-    INSERT INTO day_closure_cache (date, is_closed, reason, updated_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(date) DO UPDATE SET
-      is_closed  = excluded.is_closed,
-      reason     = excluded.reason,
-      updated_at = excluded.updated_at
-  `).run(date, isClosed ? 1 : 0, reason, now)
+  db.transaction(() => {
+    db.prepare(`
+      INSERT INTO day_closure_cache (date, is_closed, reason, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(date) DO UPDATE SET
+        is_closed  = excluded.is_closed,
+        reason     = excluded.reason,
+        updated_at = excluded.updated_at
+    `).run(date, isClosed ? 1 : 0, reason, now)
 
-  // Enqueue upsert to Supabase so all devices see the same closure state
-  enqueueWrite('day_closures', 'upsert', {
-    date,
-    is_closed: isClosed,
-    reason: reason || '',
-    updated_at: now,
-  })
+    // Enqueue upsert to Supabase so all devices see the same closure state
+    enqueueWrite('day_closures', 'upsert', {
+      date,
+      is_closed: isClosed,
+      reason: reason || '',
+      updated_at: now,
+    })
+  })()
 }
 
 /**
@@ -764,3 +783,126 @@ export function getDayClosuresByMonth(
 }
 
 
+
+const unresolved = "status IN ('pending', 'error', 'dead')"
+const queueDate = "coalesce(json_extract(payload, '$.date'), json_extract(payload, '$._deleteByDate'))"
+
+function bumpLocalWriteVersion(table: string): void {
+  getLocalDb().prepare(`
+    INSERT INTO local_write_versions VALUES (?, 1)
+    ON CONFLICT(table_name) DO UPDATE SET version = version + 1
+  `).run(table)
+}
+
+export function getLocalWriteVersion(table: string): number {
+  const row = getLocalDb().prepare('SELECT version FROM local_write_versions WHERE table_name = ?').get(table) as { version: number } | undefined
+  return row?.version ?? 0
+}
+
+export function getUnresolvedDates(table: string): Set<string> {
+  const rows = getLocalDb().prepare(`
+    SELECT DISTINCT ${queueDate} AS date FROM sync_queue WHERE table_name = ? AND ${unresolved}
+  `).all(table) as { date: string | null }[]
+  return new Set(rows.flatMap(row => row.date ? [row.date] : []))
+}
+
+export function getQueueItem(id: string): SyncQueueItem | undefined {
+  return getLocalDb().prepare('SELECT * FROM sync_queue WHERE id = ?').get(id) as SyncQueueItem | undefined
+}
+
+export function hasEarlierUnresolvedWrite(item: SyncQueueItem, date: string): boolean {
+  return !!getLocalDb().prepare(`
+    SELECT 1 FROM sync_queue WHERE table_name = ? AND ${queueDate} = ? AND ${unresolved}
+    AND rowid < (SELECT rowid FROM sync_queue WHERE id = ?) LIMIT 1
+  `).get(item.table_name, date, item.id)
+}
+
+export function hasUnresolvedMovement(id: string): boolean {
+  return !!getLocalDb().prepare(`
+    SELECT 1 FROM sync_queue WHERE table_name = 'stock_movements' AND operation = 'insert'
+    AND json_extract(payload, '$.id') = ? AND ${unresolved} LIMIT 1
+  `).get(id)
+}
+
+type DayTable = 'refill_sales' | 'daily_expenses'
+type CacheRow = Record<string, unknown>
+const dayCache = {
+  refill_sales: { remove: deleteRefillSalesByDate, insert: cacheRefillSales },
+  daily_expenses: { remove: deleteDailyExpensesByDate, insert: cacheDailyExpenses },
+}
+
+export function commitDayReplacement(
+  date: string,
+  parts: { table: DayTable; rows: CacheRow[] }[],
+  types: { table: string; row: CacheRow }[] = []
+): void {
+  const db = getLocalDb()
+  db.transaction(() => {
+    for (const type of types) enqueueWrite(type.table, 'upsert', type.row)
+    for (const { table, rows } of parts) {
+      db.prepare(`DELETE FROM sync_queue WHERE table_name = ? AND ${queueDate} = ? AND ${unresolved}`).run(table, date)
+      for (const row of rows) enqueueWrite(table, 'insert', row)
+      enqueueWrite(table, 'delete', { _deleteByDate: date, _keepIds: rows.map(row => row.id) })
+      dayCache[table].remove(date)
+      dayCache[table].insert(rows)
+    }
+  })()
+}
+
+export function applyDaySnapshot(table: DayTable, date: string, rows: CacheRow[], version: number): boolean {
+  if (getLocalWriteVersion(table) !== version || hasPendingSyncForDate(table, date)) return false
+  getLocalDb().transaction(() => {
+    dayCache[table].remove(date)
+    dayCache[table].insert(rows)
+  })()
+  return true
+}
+
+const datedCacheTables = {
+  stock_movements: 'stock_movements_cache',
+  item_sales: 'item_sales_cache',
+  refill_sales: 'refill_sales_cache',
+  daily_expenses: 'daily_expenses_cache',
+  day_closures: 'day_closure_cache',
+} as const
+
+export function applyDatedSnapshot<T extends { date: string }>(
+  table: keyof typeof datedCacheTables, rows: T[], version: number, insert: (rows: T[]) => void
+): void {
+  if (getLocalWriteVersion(table) !== version) return
+  const protectedDates = getUnresolvedDates(table)
+  const db = getLocalDb()
+  db.transaction(() => {
+    db.prepare(`DELETE FROM ${datedCacheTables[table]} WHERE date NOT IN (SELECT value FROM json_each(?))`)
+      .run(JSON.stringify([...protectedDates]))
+    insert(rows.filter(row => !protectedDates.has(row.date)))
+    setLastSyncedAt(table)
+  })()
+}
+
+export function rejectRetailSale(saleId: string, movementId: string, date: string, message: string, rejectedMovementQueueId?: string): void {
+  const db = getLocalDb()
+  db.transaction(() => {
+    db.prepare('DELETE FROM item_sales_cache WHERE id = ?').run(saleId)
+    db.prepare('DELETE FROM stock_movements_cache WHERE id = ?').run(movementId)
+    if (rejectedMovementQueueId) markQueueItem(rejectedMovementQueueId, 'done', message)
+    else enqueueWrite('stock_movements', 'delete', { id: movementId, date })
+    const sale = db.prepare(`
+      SELECT id FROM sync_queue WHERE table_name = 'item_sales' AND operation = 'insert'
+        AND json_extract(payload, '$.id') = ? AND ${unresolved}
+    `).get(saleId) as { id: string } | undefined
+    if (sale) markQueueItem(sale.id, 'done', message)
+  })()
+}
+
+export function getUnresolvedStockMovementIds(): Set<string> {
+  const rows = getLocalDb().prepare(`
+    SELECT DISTINCT json_extract(payload, '$.id') AS id FROM sync_queue
+    WHERE table_name = 'stock_movements' AND ${unresolved}
+  `).all() as { id: string | null }[]
+  return new Set(rows.flatMap(row => row.id ? [row.id] : []))
+}
+
+export function hasUnresolvedWrites(table: string): boolean {
+  return !!getLocalDb().prepare(`SELECT 1 FROM sync_queue WHERE table_name = ? AND ${unresolved} LIMIT 1`).get(table)
+}

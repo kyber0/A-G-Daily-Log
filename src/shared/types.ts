@@ -70,6 +70,7 @@ export interface DraftPayload {
 // ─── Day load/save payloads ───────────────────────────────────────────────────
 
 export interface DayTarget {
+  syncPending?: boolean
   filePath: string    // resolved absolute path to monthly .xlsx
   sheetName: string   // e.g. "AUG29"
 }

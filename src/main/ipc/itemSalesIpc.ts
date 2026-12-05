@@ -2,149 +2,76 @@ import { ipcMain } from 'electron'
 import { randomUUID } from 'crypto'
 import type { IpcResult, ItemSale } from '../../shared/types'
 import { withSupabaseRetry } from '../supabase/client'
-import { isOnline } from '../store/syncEngine'
-import { getCachedItemSalesByMonth, cacheItemSales, enqueueWrite, getCachedItems, hasPendingSyncForMonth } from '../store/localDb'
+import { isOnline, flushOnlineWrites } from '../store/syncEngine'
+import { getCachedItemSalesByMonth, cacheItemSales, cacheStockMovements, enqueueWrite, getCachedItems, getCachedBuyers, getLocalDb, getQueueItem, getLocalWriteVersion, hasPendingSyncForMonth } from '../store/localDb'
 
-function saveItemSaleOffline(sale: ItemSale): IpcResult<void> {
-  const cachedItems = getCachedItems()
-  const matched = cachedItems.find((i: any) =>
-    (sale.itemId && i.id === sale.itemId) ||
-    (sale.item && (i.name as string).toLowerCase() === sale.item.toLowerCase()) ||
-    (sale.itemCode && i.code && (i.code as string).toLowerCase() === sale.itemCode.toLowerCase())
-  )
-  const resolvedItemId = (matched?.id as string) || sale.itemId || randomUUID()
-  const unitPrice = sale.price > 0 ? sale.price : Number(matched?.srp) || 0
+function findCachedItem(sale: ItemSale) {
+  const items = getCachedItems()
+  return items.find(item => sale.itemId && item.id === sale.itemId)
+    ?? items.find(item => sale.item && String(item.name).toLowerCase() === sale.item.trim().toLowerCase())
+    ?? items.find(item => sale.itemCode && item.code && String(item.code).toLowerCase() === sale.itemCode.trim().toLowerCase())
+}
+
+function persistRetailSale(sale: ItemSale, item: Record<string, unknown>, unitPrice: number, buyerId: string | null): string {
   const saleId = randomUUID()
   const movementId = randomUUID()
-
-  // 1. Cache to local SQLite immediately
-  cacheItemSales([{
-    id: saleId,
-    item_id: resolvedItemId,
-    item_name: (matched?.name as string) || sale.item || 'Unknown Item',
-    item_code: (matched?.code as string) || sale.itemCode || null,
-    item_srp: unitPrice,
-    category_name: (matched?.category_name as string) || sale.category || null,
-    quantity: sale.qty || 0,
-    unit_price_at_sale: unitPrice,
-    discount: sale.discount || 0,
-    date: sale.date,
-    remarks: sale.remarks || null,
+  const movement = {
+    id: movementId, item_id: item.id, direction: 'out', quantity: sale.qty || 0,
+    buyer_id: buyerId, date: sale.date, source: 'sales_entry',
+    note: sale.remarks ? `Retail sale to ${sale.remarks}` : 'Retail counter sale',
+  }
+  const saleRow = {
+    id: saleId, item_id: item.id, quantity: movement.quantity, unit_price_at_sale: unitPrice,
+    discount: sale.discount || 0, date: sale.date, remarks: sale.remarks || null,
     stock_movement_id: movementId,
-    created_at: new Date().toISOString()
-  }])
+  }
 
-  // 2. Queue for background sync when back online
-  enqueueWrite('stock_movements', 'insert', {
-    id: movementId,
-    item_id: resolvedItemId,
-    direction: 'out',
-    quantity: sale.qty || 0,
-    buyer_id: sale.buyerId || null,
-    date: sale.date,
-    source: 'sales_entry',
-    note: sale.remarks ? `Retail sale to ${sale.remarks}` : 'Retail counter sale'
-  })
-  enqueueWrite('item_sales', 'insert', {
-    id: saleId,
-    item_id: resolvedItemId,
-    quantity: sale.qty || 0,
-    unit_price_at_sale: unitPrice,
-    discount: sale.discount || 0,
-    date: sale.date,
-    remarks: sale.remarks || null,
-    stock_movement_id: movementId
-  })
-
-  return { ok: true, data: undefined }
+  return getLocalDb().transaction(() => {
+    cacheStockMovements([{
+      ...movement, source_id: null, item_name: item.name || sale.item || null,
+      item_code: item.code || sale.itemCode || null,
+      buyer_name: getCachedBuyers().find(buyer => buyer.id === buyerId)?.name ?? null,
+    }])
+    cacheItemSales([{
+      ...saleRow, item_name: item.name || sale.item || null,
+      item_code: item.code || sale.itemCode || null, item_srp: unitPrice,
+      category_name: item.category_name || sale.category || null, created_at: new Date().toISOString(),
+    }])
+    enqueueWrite('stock_movements', 'insert', { ...movement, _retailPair: saleId })
+    return enqueueWrite('item_sales', 'insert', { ...saleRow, _retailPair: movementId })
+  })()
 }
 
 export function registerItemSalesIpc(): void {
   ipcMain.handle('itemSales:save', async (_event, sale: ItemSale): Promise<IpcResult<void>> => {
     try {
-      if (!isOnline()) {
-        return saveItemSaleOffline(sale)
-      }
-
-      try {
-        const res = await withSupabaseRetry<IpcResult<void>>(async (sb): Promise<IpcResult<void>> => {
-          // 1. Resolve item ID
-          const { itemId, unitPrice } = await resolveItemId(sb, sale, true)
-
-          if (!itemId) {
-            return { ok: false, error: `Product "${sale.item}" not found in catalog. Please select a valid product.` }
-          }
-
-          // Resolve buyer
-          let buyerId: string | null = null
-          const OWN_SHOP_NAME = 'A&G (LW-BAAO)'
-
-          if (sale.buyerId) {
-            buyerId = sale.buyerId
-          } else {
-            const remarkTrimmed = sale.remarks && sale.remarks.trim() ? sale.remarks.trim() : ''
-            if (remarkTrimmed) {
-              const { data: buyerData } = await sb.from('buyers').select('id').ilike('name', remarkTrimmed).limit(1)
-              if (buyerData && buyerData.length > 0) buyerId = buyerData[0].id
-            }
-            if (!buyerId) {
-              const isOwnShop = !remarkTrimmed || remarkTrimmed.toUpperCase().includes('A&G')
-              if (isOwnShop) {
-                const { data: ownData } = await sb.from('buyers').select('id').ilike('name', OWN_SHOP_NAME).limit(1)
-                if (ownData && ownData.length > 0) {
-                  buyerId = ownData[0].id
-                } else {
-                  const { data: newBuyer } = await sb.from('buyers').insert({ name: OWN_SHOP_NAME, is_own_shop: true }).select('id').single()
-                  if (newBuyer) buyerId = newBuyer.id
-                }
-              }
-            }
-          }
-
-          // 2. Insert into stock_movements
-          const { data: movement, error: movErr } = await sb
-            .from('stock_movements')
-            .insert({
-              item_id: itemId,
-              direction: 'out',
-              quantity: sale.qty || 0,
-              buyer_id: buyerId,
-              date: sale.date,
-              source: 'sales_entry',
-              note: sale.remarks ? `Retail sale to ${sale.remarks}` : 'Retail counter sale'
-            })
-            .select('id')
-            .single()
-
-          if (movErr) console.error('[itemSales:save] Movement insert error:', movErr)
-
-          // 3. Insert into item_sales
-          const { error: saleErr } = await sb.from('item_sales').insert({
-            item_id: itemId,
-            quantity: sale.qty || 0,
-            unit_price_at_sale: unitPrice,
-            discount: sale.discount || 0,
-            date: sale.date,
-            remarks: sale.remarks || null,
-            stock_movement_id: movement?.id || null
+      let item = findCachedItem(sale)
+      let unitPrice = sale.price || Number(item?.srp) || 0
+      let buyerId = sale.buyerId || null
+      if (isOnline()) {
+        try {
+          const resolved = await withSupabaseRetry(async sb => {
+            const product = item ? null : await resolveItemId(sb, sale, true)
+            return { product, buyer: await resolveSaleBuyer(sb, sale) }
           })
-
-          if (saleErr) return { ok: false, error: saleErr.message }
-          return { ok: true, data: undefined }
-        })
-
-        if (!res.ok) {
-          console.warn('[itemSales:save] Online save failed, falling back to offline:', res.error)
-          return saveItemSaleOffline(sale)
+          buyerId = resolved.buyer
+          if (resolved.product?.itemId) {
+            item = { id: resolved.product.itemId, name: resolved.product.itemName }
+            unitPrice = resolved.product.unitPrice
+          }
+        } catch (error) {
+          console.warn('[itemSales:save] Catalog or buyer lookup unavailable:', error)
         }
-        return { ok: true, data: undefined }
-      } catch (onlineErr) {
-        console.warn('[itemSales:save] Online save threw exception, falling back to offline:', onlineErr)
-        return saveItemSaleOffline(sale)
       }
-    } catch (e: unknown) {
-      console.error('Failed to save item sale, falling back to offline:', e)
-      return saveItemSaleOffline(sale)
+      if (!item) return { ok: false, error: 'Product not found in the catalog. Select an existing product and try again.' }
+
+      const queueId = persistRetailSale(sale, item, unitPrice, buyerId)
+      await flushOnlineWrites()
+      const result = getQueueItem(queueId)
+      if (result?.status === 'done' && result.error_msg) return { ok: false, error: result.error_msg }
+      return { ok: true, data: undefined }
+    } catch (error) {
+      return { ok: false, error: String(error) }
     }
   })
 
@@ -159,6 +86,7 @@ export function registerItemSalesIpc(): void {
         return loadItemSalesFromCache(monthStr)
       }
 
+      const version = getLocalWriteVersion('item_sales')
       return await withSupabaseRetry(async (sb) => {
         const parts = monthStr.split('-')
         const year = parseInt(parts[0], 10)
@@ -184,7 +112,10 @@ export function registerItemSalesIpc(): void {
           return loadItemSalesFromCache(monthStr)
         }
 
-        if (data && data.length > 0 && !hasPendingSyncForMonth('item_sales', monthStr)) {
+        if (version !== getLocalWriteVersion('item_sales') || hasPendingSyncForMonth('item_sales', monthStr)) {
+          return loadItemSalesFromCache(monthStr)
+        }
+        if (data && data.length > 0) {
           cacheItemSales(data.map((r: any) => ({
             id: r.id,
             item_id: r.items?.id || null,
@@ -478,3 +409,33 @@ async function resolveItemId(
   return { itemId, unitPrice, itemName }
 }
 
+
+async function resolveSaleBuyer(sb: Parameters<Parameters<typeof withSupabaseRetry>[0]>[0], sale: ItemSale): Promise<string | null> {
+  // Resolve buyer
+  let buyerId: string | null = null
+  const OWN_SHOP_NAME = 'A&G (LW-BAAO)'
+
+  if (sale.buyerId) {
+    buyerId = sale.buyerId
+  } else {
+    const remarkTrimmed = sale.remarks && sale.remarks.trim() ? sale.remarks.trim() : ''
+    if (remarkTrimmed) {
+      const { data: buyerData } = await sb.from('buyers').select('id').ilike('name', remarkTrimmed).limit(1)
+      if (buyerData && buyerData.length > 0) buyerId = buyerData[0].id
+    }
+    if (!buyerId) {
+      const isOwnShop = !remarkTrimmed || remarkTrimmed.toUpperCase().includes('A&G')
+      if (isOwnShop) {
+        const { data: ownData } = await sb.from('buyers').select('id').ilike('name', OWN_SHOP_NAME).limit(1)
+        if (ownData && ownData.length > 0) {
+          buyerId = ownData[0].id
+        } else {
+          const { data: newBuyer } = await sb.from('buyers').insert({ name: OWN_SHOP_NAME, is_own_shop: true }).select('id').single()
+          if (newBuyer) buyerId = newBuyer.id
+        }
+      }
+    }
+  }
+
+  return buyerId
+}

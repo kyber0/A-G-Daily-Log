@@ -37,3 +37,5 @@ plan/INFO/
 *.xlsx
 *.xls
 !resources/templates/*.xlsx
+
+.hub/

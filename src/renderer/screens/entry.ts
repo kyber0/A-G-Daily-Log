@@ -71,6 +71,7 @@ export function renderEntryScreen(
   // ── State ──────────────────────────────────────────────────────────────────
   let currentDate = todayISO()
   let rows: SaleRow[] = []
+  let isAddingSale = false
   let dayExpenses: ExpenseEntry[] = []
   let editingIndex: number | null = null
   let currentMode: SaleMode = 'PICKUP'
@@ -88,14 +89,12 @@ export function renderEntryScreen(
   autoSaveIntervalId = setInterval(async () => {
     const now = new Date()
     if (now.getHours() === 18 && now.getMinutes() === 30) {
-      const todayStr = now.toISOString().split('T')[0]
-      if (lastAutoSaveDate !== todayStr && !isClosed && rows.length > 0) {
+      const todayStr = todayISO()
+      if (lastAutoSaveDate !== todayStr && currentDate === todayStr && !isClosed && rows.length > 0) {
         lastAutoSaveDate = todayStr
         const { sheet } = getIndicator(currentDate)
         showToast(`Auto-saving ${sheet} at 6:30 PM...`, 'info')
-        await window.api.saveDay(currentDate, rows)
-        await window.api.clearDraft(currentDate)
-        window.api.appendLog('AUTO_SAVE', `Auto-saved day ${currentDate} (${rows.length} rows)`)
+        await performAutoSave()
       }
     }
   }, 60000)
@@ -788,7 +787,6 @@ export function renderEntryScreen(
       pastClosedOverlay.classList.remove('hidden')
 
       // Disable Add button
-      addBtn.disabled = true
       addBtn.style.opacity = '0.4'
       addBtn.style.cursor = 'not-allowed'
 
@@ -822,7 +820,6 @@ export function renderEntryScreen(
       overlay.classList.remove('hidden')
       overlayReason.textContent = displayReason
 
-      addBtn.disabled = true
       addBtn.style.opacity = '0.4'
       addBtn.style.cursor = 'not-allowed'
 
@@ -841,7 +838,6 @@ export function renderEntryScreen(
       reasonEl.textContent = ''
       pastOverlay.classList.remove('hidden')
 
-      addBtn.disabled = true
       addBtn.style.opacity = '0.4'
       addBtn.style.cursor = 'not-allowed'
 
@@ -853,13 +849,13 @@ export function renderEntryScreen(
       banner.classList.toggle('hidden', !isSunday)
       reasonEl.textContent = ''
 
-      addBtn.disabled = false
       addBtn.style.opacity = ''
       addBtn.style.cursor = ''
 
       btn.innerHTML = `${Icons.xCircle} Mark as Closed`
       btn.className = 'day-menu-item day-menu-item--danger'
     }
+    updateSaleButton()
   }
 
 
@@ -945,10 +941,14 @@ export function renderEntryScreen(
   }
 
   // ── Add / Edit ────────────────────────────────────────────────────────────
-  let isAddingSale = false
+  function updateSaleButton(): void {
+    const button = container.querySelector<HTMLButtonElement>('#btn-add')
+    if (!button) return
+    button.disabled = isClosed || isPastDayLocked || isAddingSale || (rows.length >= MAX_ROWS && editingIndex === null)
+  }
 
   function handleAdd(): void {
-    if (isAddingSale) return
+    if (isAddingSale || isClosed || isPastDayLocked) return
 
     const container = (document.getElementById('sel-container') as HTMLInputElement).value.trim().toUpperCase()
     const water     = (document.getElementById('sel-water')     as HTMLSelectElement).value
@@ -971,8 +971,8 @@ export function renderEntryScreen(
 
     // Lock to prevent double-click / rapid multiple-clicks accidental duplicate additions
     isAddingSale = true
-    const addBtn = document.getElementById('btn-add') as HTMLButtonElement | null
-    if (addBtn) addBtn.disabled = true
+    const addBtn = document.getElementById('btn-add')
+    updateSaleButton()
 
     try {
       if (editingIndex !== null) {
@@ -1025,10 +1025,7 @@ export function renderEntryScreen(
       // Debounce window: re-enable button and release lock after 400ms
       setTimeout(() => {
         isAddingSale = false
-        const currentBtn = document.getElementById('btn-add') as HTMLButtonElement | null
-        if (currentBtn) {
-          currentBtn.disabled = rows.length >= MAX_ROWS && editingIndex === null
-        }
+        if (addBtn?.isConnected) updateSaleButton()
       }, 400)
     }
   }
@@ -1078,12 +1075,14 @@ export function renderEntryScreen(
     document.getElementById('edit-banner')!.classList.remove('hidden')
     document.getElementById('edit-row-num')!.textContent = String(index + 1)
     document.getElementById('btn-add')!.innerHTML = `${Icons.check} Update Sale`
+    updateSaleButton()
   }
 
   function cancelEdit(): void {
     editingIndex = null
     document.getElementById('edit-banner')!.classList.add('hidden')
     document.getElementById('btn-add')!.innerHTML = `${Icons.plus} Add Sale`
+    updateSaleButton()
     ;(document.getElementById('inp-qty') as HTMLInputElement).value = '1'
     autofillPrice()
   }
@@ -1121,7 +1120,6 @@ export function renderEntryScreen(
   function refreshTable(): void {
     const tbody = document.getElementById('sales-tbody')!
     const counter = document.getElementById('row-counter')!
-    const addBtn  = document.getElementById('btn-add')!
 
     if (rows.length === 0) {
       tbody.innerHTML = `
@@ -1161,7 +1159,7 @@ export function renderEntryScreen(
     const atLimit = rows.length >= MAX_ROWS
     counter.textContent = `${rows.length} / ${MAX_ROWS} rows`
     counter.classList.toggle('at-limit', atLimit)
-    addBtn.toggleAttribute('disabled', atLimit && editingIndex === null)
+    updateSaleButton()
 
     // Running totals
     const totalAmount = rows.reduce((s, r) => s + r.qty * r.price, 0)
@@ -1259,13 +1257,15 @@ export function renderEntryScreen(
   }
 
   // ── Auto-save to Supabase ──────────────────────────────────────────────────
-  function updateSyncStatus(status: 'saving' | 'saved' | 'error', errorMsg?: string): void {
+  function updateSyncStatus(status: 'saving' | 'saved' | 'pending' | 'error', errorMsg?: string): void {
     const el = document.getElementById('sync-status')
     if (!el) return
     if (status === 'saving') {
       el.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;color:var(--clr-primary);"><span class="spinner" style="width:12px;height:12px;border-width:2px;"></span> Syncing...</span>`
     } else if (status === 'saved') {
       el.innerHTML = `<span style="display:inline-flex;align-items:center;gap:5px;color:var(--clr-text-muted);">${Icons.check} Synced</span>`
+    } else if (status === 'pending') {
+      el.textContent = 'Saved locally · sync pending'
     } else if (status === 'error') {
       el.innerHTML = `<span style="display:inline-flex;align-items:center;gap:5px;color:var(--clr-error);" title="${errorMsg || ''}">${Icons.alertTriangle} Sync failed</span>`
     }
@@ -1280,6 +1280,7 @@ export function renderEntryScreen(
     if (autoSaveTimer) clearTimeout(autoSaveTimer)
     scheduleDraftSave()
     autoSaveTimer = setTimeout(async () => {
+      autoSaveTimer = null
       await performAutoSave()
     }, 400)
   }
@@ -1292,12 +1293,14 @@ export function renderEntryScreen(
     isAutoSaving = true
     updateSyncStatus('saving')
 
+    const date = currentDate
+    const snapshot = rows.map(row => ({ ...row }))
     try {
-      const result = await window.api.saveDay(currentDate, rows)
+      const result = await window.api.saveDay(date, snapshot)
       if (result.ok) {
-        await window.api.clearDraft(currentDate)
-        window.api.appendLog('AUTO_SAVE', `Auto-saved day ${currentDate} (${rows.length} rows)`)
-        updateSyncStatus('saved')
+        if (currentDate === date && !autoSaveTimer && !hasPendingAutoSave) await window.api.clearDraft(date)
+        window.api.appendLog('AUTO_SAVE', `Auto-saved day ${date} (${snapshot.length} rows)`)
+        if (currentDate === date) updateSyncStatus(result.data.syncPending ? 'pending' : 'saved')
       } else {
         updateSyncStatus('error', result.error)
         showToast(`Auto-save error: ${result.error}`, 'error', 5000)
